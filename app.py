@@ -5,8 +5,10 @@ A high-fidelity, NON-FUNCTIONAL monitoring prototype for a micro-grid Battery
 Energy Storage System (BESS), built for a Monday engineering "show and tell".
 
 Physical system being *simulated* (no Modbus / serial / live control):
-    - 16S Sodium-ion (Na-ion) 20 Ah battery pack (~3.1 V per cell).
-    - Victron 5 kVA inverter/charger (hard limits: 20 A charge, 3.3 A discharge).
+    - 38.8 kWh Sodium-ion (Na-ion) pack: 16 x 2.425 kWh modules in parallel,
+      each a 16S1P 50 Ah string at 48.5 V nominal (~3.03 V per cell).
+    - ~6.5 kW continuous inverter/charger (c/6 max C-rate => ~134 A limit).
+    - Operating temperature -30 °C to +80 °C.
     - An Energy Management System (EMS) performing tariff arbitrage against the
       Australian NEM (VIC1) spot market.
 
@@ -17,11 +19,9 @@ Design language
     - Amber/red are reserved exclusively for FAULT states (cell imbalance).
 
 Data model
-    - Everything is synthetic (Pandas/NumPy) and reacts to the sidebar sliders,
-      EXCEPT the 12-hour spot-price history, which reuses the existing
-      `fetch_vic1_prices()` data-access layer (live API -> JSON cache ->
-      synthetic fallback). Its final point is forced to match the sidebar
-      "Simulated Spot Price" slider so the presenter controls the "now" price.
+    - Battery telemetry is synthetic (Pandas/NumPy) and reacts to the sidebar
+      sliders, EXCEPT the VIC1 spot price, which is the real live price fetched
+      via `fetch_vic1_prices()` (OpenElectricity API -> JSON cache).
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-# Reuse the existing VIC1 spot-price data layer (live -> cache -> synthetic).
+# Reuse the existing VIC1 spot-price data layer (live -> cache).
 from price_fetcher import fetch_vic1_prices
 
 # ---------------------------------------------------------------------------
@@ -57,15 +57,25 @@ RED           = "#ff3b3b"                 # hard fault (imbalance)
 # ---------------------------------------------------------------------------
 AEST = ZoneInfo("Australia/Sydney")
 
-N_CELLS               = 16      # 16S pack
-NOMINAL_CELL_V        = 3.1     # Na-ion nominal voltage
-CHARGE_LIMIT_A        = 20.0    # Victron max charge current
-DISCHARGE_LIMIT_A     = 3.3     # Victron max discharge current
-MAX_POWER_W           = 2000.0  # EMS slider range (+/- 2 kW)
-DVCC_CHARGE_CAP_W     = 1000.0  # DVCC hardware clamp: max charge power
-DVCC_DISCHARGE_CAP_W  = -160.0  # DVCC hardware clamp: max discharge power
+N_MODULES             = 16      # parallel modules (2.425 kWh each)
+N_CELLS               = 16      # 16S per module
+NOMINAL_CELL_V        = 3.03    # Na-ion nominal (~48.5 V / 16S)
+PACK_NOMINAL_V        = 48.5    # 48.5 V nominal
+NOMINAL_CAPACITY_KWH  = 38.8    # 38.8 kWh (16 x 2.425 kWh)
+MODULE_CAPACITY_AH    = 50.0    # 16S1P 50 Ah per module
+OP_TEMP_MIN_C         = -30.0   # operating temperature range
+OP_TEMP_MAX_C         = 80.0
+CHARGE_LIMIT_A        = 134.0   # ~6.5 kW / 48.5 V (c/6 of 800 Ah)
+DISCHARGE_LIMIT_A     = 134.0   # ~6.5 kW / 48.5 V (c/6 of 800 Ah)
+MAX_POWER_W           = 6500.0  # ~6.5 kW continuous output / EMS slider range
+DVCC_CHARGE_CAP_W     = 5000.0  # DVCC hardware clamp: max charge power
+DVCC_DISCHARGE_CAP_W  = -2000.0 # DVCC hardware clamp: max discharge power
 FAULT_CELL_INDEX      = 7       # zero-based index of "Cell 8"
-FAULT_CELL_V          = 3.9     # voltage Cell 8 spikes to on fault
+FAULT_CELL_V          = 3.66    # voltage Cell 8 spikes to on fault
+
+# Placeholder 7-day energy telemetry: ~6 h charge + 6 h discharge per day.
+ENERGY_CHARGED_7D_KWH    = 273.0  # 6.5 kW x 6 h/day x 7 days
+ENERGY_DISCHARGED_7D_KWH = 269.0  # a few kWh less than charged
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +83,7 @@ FAULT_CELL_V          = 3.9     # voltage Cell 8 spikes to on fault
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="Sodium Batteries Australia — BESS",
-    page_icon="🔋",
+    #page_icon="🔋",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -201,14 +211,11 @@ def inject_css() -> None:
 # ---------------------------------------------------------------------------
 def render_sidebar() -> dict:
     """Collect all presenter controls. Returns a dict of their values."""
-    st.sidebar.markdown("### 🎛️ Presenter Tools")
+    st.sidebar.markdown("### Presenter Tools")
     st.sidebar.caption("Drag these live to drive the simulated telemetry.")
 
-    spot_price = st.sidebar.slider(
-        "Simulated Spot Price ($/MWh)", -100.0, 500.0, 85.0, 5.0
-    )
     commanded_power = st.sidebar.slider(
-        "EMS Commanded Power (W)", -2000.0, 2000.0, 0.0, 20.0
+        "EMS Commanded Power (W)", -MAX_POWER_W, MAX_POWER_W, 0.0, 50.0
     )
     soc = st.sidebar.slider("Pack State of Charge (%)", 0.0, 100.0, 62.0, 1.0)
 
@@ -217,7 +224,6 @@ def render_sidebar() -> dict:
     dvcc_clamp = st.sidebar.toggle("Simulate DVCC Hardware Clamp", value=False)
 
     return {
-        "spot_price": spot_price,
         "commanded": commanded_power,
         "soc": soc,
         "inject_fault": inject_fault,
@@ -248,8 +254,8 @@ def resolve_actual_power(commanded: float, dvcc_clamp: bool) -> float:
     """Apply the Victron DVCC hardware clamp to the commanded power.
 
     When DVCC is active the inverter can never exceed:
-        - 1000 W  when charging (positive commanded power)
-        - 160 W   when discharging (negative commanded power)
+        - 5000 W  when charging (positive commanded power)
+        - 2000 W  when discharging (negative commanded power)
     regardless of what the EMS is asking for.
     """
     actual = commanded
@@ -265,9 +271,9 @@ def resolve_actual_power(commanded: float, dvcc_clamp: bool) -> float:
 # 7. SYNTHETIC TELEMETRY GENERATORS  (NumPy / Pandas — no I/O)
 # ---------------------------------------------------------------------------
 def cell_voltages(inject_fault: bool, seed: int = 7) -> np.ndarray:
-    """16 cell voltages ~3.1 V nominal with small noise.
+    """16 cell voltages ~3.03 V nominal with small noise.
 
-    On fault, Cell 8 (index 7) is driven to 3.9 V to emulate a bad cell.
+    On fault, Cell 8 (index 7) is driven to 3.66 V to emulate a bad cell.
     """
     rng = np.random.RandomState(seed)
     volts = NOMINAL_CELL_V + rng.normal(0.0, 0.02, N_CELLS)
@@ -289,68 +295,22 @@ def _to_aest_naive(dt: datetime) -> datetime:
     return dt.astimezone(AEST).replace(tzinfo=None)
 
 
-def _synthetic_spot(slider_price: float, seed: int = 5) -> pd.DataFrame:
-    """Local fallback 12 h spot-price series (only used if the API layer fails)."""
-    rng = np.random.RandomState(seed)
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    times = [now - timedelta(minutes=5 * (143 - i)) for i in range(144)]
+def get_spot_series() -> tuple[pd.DataFrame, str, float]:
+    """Latest VIC1 5-min spot-price history from the live data layer.
 
-    prices: list[float] = []
-    prev = 85.0
-    for t in times:
-        local = t.astimezone(AEST)
-        hour = local.hour + local.minute / 60.0
-        pattern = (
-            65.0
-            + 30 * np.exp(-((hour - 7.5) ** 2) / 8)    # morning peak
-            + 40 * np.exp(-((hour - 17.5) ** 2) / 6)   # evening peak
-            - 10 * np.exp(-((hour - 12.5) ** 2) / 12)  # solar trough
-        )
-        prev = max(-50.0, prev + 0.05 * (pattern - prev) + rng.normal(0, 3))
-        prices.append(round(prev, 2))
-
-    df = pd.DataFrame({"utc_time": times, "price": prices})
-    return _ramp_to_slider(df, slider_price)
-
-
-def _ramp_to_slider(df: pd.DataFrame, slider_price: float, ramp_points: int = 12) -> pd.DataFrame:
-    """Smoothly bend the tail of a price series so its LAST point equals the slider.
-
-    A linear ramp over the last `ramp_points` intervals avoids a visual jump
-    at the right-hand edge of the chart.
-    """
-    df = df.reset_index(drop=True)
-    n = len(df)
-    if n == 0:
-        return df
-    k = min(ramp_points, n)
-    actual_last = df["price"].iloc[-1]
-    offset = slider_price - actual_last
-    ramp = np.linspace(0.0, 1.0, k)
-    df.loc[df.index[-k:], "price"] = df["price"].iloc[-k:].to_numpy() + offset * ramp
-    df.loc[df.index[-1], "price"] = slider_price  # force exact match
-    return df
-
-
-def get_spot_series(slider_price: float) -> tuple[pd.DataFrame, str]:
-    """12 h VIC1 spot-price history ending at the sidebar slider value.
-
-    Reuses the existing `fetch_vic1_prices()` layer (live -> cache -> synthetic)
-    and returns ``(history_df, freshness_status)``.
+    Returns ``(history_df, freshness_status, latest_price)``.
     """
     try:
         df, status = fetch_vic1_prices(history_hours=12)
-        hist = df[~df["is_forecast"]].copy() if "is_forecast" in df.columns else df.copy()
     except Exception:
-        hist, status = pd.DataFrame(), "offline"
+        df, status = pd.DataFrame(), "error"
 
-    if hist is None or len(hist) == 0:
-        hist = _synthetic_spot(slider_price)
-        status = "offline"
+    if df is None or len(df) == 0:
+        return pd.DataFrame(columns=["utc_time", "price"]), "error", float("nan")
 
-    hist = hist.sort_values("utc_time").reset_index(drop=True)
-    hist = _ramp_to_slider(hist, slider_price)
-    return hist, status
+    hist = df.sort_values("utc_time").reset_index(drop=True)
+    latest_price = float(hist["price"].iloc[-1])
+    return hist, status, latest_price
 
 
 def get_dispatch_series(actual_power: float, seed: int = 11) -> tuple[list[datetime], np.ndarray]:
@@ -415,15 +375,15 @@ def render_power_gauge(actual_power: float) -> go.Figure:
     """180-degree semi-circular power gauge.
 
     Geometry: a flat-bottom semicircle in Cartesian space.
-        - left  (180 deg)  = -2000 W (discharge)
-        - top   ( 90 deg)  =     0 W (standby)
-        - right (  0 deg)  = +2000 W (charge)
+        - left  (180 deg)  = -6.5 kW (discharge)
+        - top   ( 90 deg)  =     0 kW (standby)
+        - right (  0 deg)  = +6.5 kW (charge)
 
     The green arc grows from the top toward the current value, with a needle
     pointing at the exact operating point. Text below the centre spells out the
-    operating mode ("0 W Standby", "160 W Discharge", "1000 W Charge", ...).
+    operating mode ("0 kW Standby", "2 kW Discharge", "5 kW Charge", ...).
     """
-    # Map power -> angle: 0 W = top (90deg), +/-2000 W = right/left (0/180deg).
+    # Map power -> angle: 0 kW = top (90deg), +/-6.5 kW = right/left (0/180deg).
     theta = 90.0 - (actual_power / MAX_POWER_W) * 90.0
     theta = max(0.0, min(180.0, theta))
 
@@ -469,50 +429,90 @@ def render_power_gauge(actual_power: float) -> go.Figure:
         mode_word = "Standby"
 
     fig.update_layout(
-        height=330,
+        height=300,
         showlegend=False,
         xaxis=dict(visible=False, range=[-1.35, 1.35]),
         yaxis=dict(visible=False, range=[-0.95, 1.3], scaleanchor="x", scaleratio=1.0),
         annotations=[
-            dict(x=0, y=0.14, text=f"<b>{abs(actual_power):.0f}</b>",
+            dict(x=0, y=0.14, text=f"<b>{abs(actual_power) / 1000:.2f}</b>",
                  showarrow=False, font=dict(size=44, color=GREEN)),
-            dict(x=0, y=-0.14, text=f"W · {mode_word}",
+            dict(x=0, y=-0.14, text=f"kW · {mode_word}",
                  showarrow=False, font=dict(size=16, color=MUTED)),
             dict(x=-1.06, y=-0.16, text="DISCHARGE",
                  showarrow=False, font=dict(size=11, color=MUTED)),
             dict(x=1.06, y=-0.16, text="CHARGE",
                  showarrow=False, font=dict(size=11, color=MUTED)),
-            dict(x=-1.06, y=-0.30, text="−2 kW",
+            dict(x=-1.06, y=-0.30, text="−6.5 kW",
                  showarrow=False, font=dict(size=11, color=MUTED)),
-            dict(x=1.06, y=-0.30, text="+2 kW",
+            dict(x=1.06, y=-0.30, text="+6.5 kW",
                  showarrow=False, font=dict(size=11, color=MUTED)),
         ],
     )
-    return _dark_layout(fig, 330)
+    return _dark_layout(fig, 300)
 
 
 def render_soc_donut(soc: float, title: str) -> go.Figure:
-    """Thick circular SOC donut with the percentage centred inside the ring."""
-    fig = go.Figure(go.Pie(
-        values=[soc, 100.0 - soc],
-        hole=0.72,
-        sort=False,
-        direction="clockwise",
-        marker=dict(colors=[GREEN, TRACK], line=dict(color=BG, width=0)),
-        textinfo="none",
-        showlegend=False,
+    """'Broken donut' SOC gauge: a 270 deg arc with a bottom gap.
+
+    - 0%   = bottom-left   (225 deg)
+    - 50%  = top           ( 90 deg)
+    - 100% = bottom-right  (-45 deg / 315 deg)
+    The bottom gap between 0% and 100% is the 'break'.
+    """
+    soc = max(0.0, min(100.0, soc))
+
+    # Track arc: 225 deg -> -45 deg (270 deg sweep over the top).
+    track_angles = np.linspace(225.0, -45.0, 271)
+    track_x = np.cos(np.radians(track_angles))
+    track_y = np.sin(np.radians(track_angles))
+
+    # Value arc: 225 deg -> theta, sweeping clockwise as SOC rises.
+    theta = 225.0 - (soc / 100.0) * 270.0
+    n_pts = max(2, int((225.0 - theta) / 1.5) + 1)
+    value_angles = np.linspace(225.0, theta, n_pts)
+    value_x = np.cos(np.radians(value_angles))
+    value_y = np.sin(np.radians(value_angles))
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=track_x, y=track_y, mode="lines",
+        line=dict(color=TRACK, width=26), hoverinfo="skip",
+    ))
+    fig.add_trace(go.Scatter(
+        x=value_x, y=value_y, mode="lines",
+        line=dict(color=GREEN, width=26), hoverinfo="skip",
+    ))
+    fig.add_trace(go.Scatter(
+        x=[value_x[-1]], y=[value_y[-1]], mode="markers",
+        marker=dict(color=GREEN, size=15, line=dict(color=BG, width=2)),
         hoverinfo="skip",
     ))
+
     fig.add_annotation(
-        text=f"<b>{soc:.0f}%</b>", x=0.5, y=0.5, showarrow=False,
+        text=f"<b>{soc:.0f}%</b>", x=0, y=0.14, showarrow=False,
         font=dict(size=30, color=GREEN),
     )
     fig.update_layout(
-        title=dict(text=title, font=dict(size=13, color=MUTED), x=0.5),
-        height=210,
-        margin=dict(l=10, r=10, t=36, b=10),
+        height=300,
+        margin=dict(l=10, r=10, t=10, b=10),
+        showlegend=False,
+        xaxis=dict(visible=False, range=[-1.2, 1.2]),
+        yaxis=dict(visible=False, range=[-0.9, 1.2], scaleanchor="x", scaleratio=1.0),
     )
-    return _dark_layout(fig, 210)
+    if title:
+        fig.update_layout(
+            title=dict(text=title, font=dict(size=13, color=MUTED), x=0.5),
+            margin=dict(l=10, r=10, t=36, b=10),
+        )
+    fig.add_annotation(
+        x=math.cos(math.radians(225.0)), y=math.sin(math.radians(225.0)) - 0.14,
+        text="0%", showarrow=False, font=dict(size=11, color=MUTED),
+    )
+    fig.add_annotation(
+        x=math.cos(math.radians(-45.0)), y=math.sin(math.radians(-45.0)) - 0.14,
+        text="100%", showarrow=False, font=dict(size=11, color=MUTED),
+    )
+    return _dark_layout(fig, 300)
 
 
 def render_cell_chart(volts: np.ndarray, inject_fault: bool) -> go.Figure:
@@ -541,8 +541,8 @@ def render_cell_chart(volts: np.ndarray, inject_fault: bool) -> go.Figure:
     return _dark_layout(fig, 260)
 
 
-def render_price_chart(hist: pd.DataFrame, slider_price: float) -> go.Figure:
-    """12 h VIC1 spot-price area chart. The final marker reflects the slider."""
+def render_price_chart(hist: pd.DataFrame, latest_price: float) -> go.Figure:
+    """12 h VIC1 spot-price area chart. The final marker reflects the latest price."""
     x = [_to_aest_naive(t) for t in hist["utc_time"]]
     y = hist["price"]
 
@@ -554,7 +554,7 @@ def render_price_chart(hist: pd.DataFrame, slider_price: float) -> go.Figure:
         name="Spot Price", hovertemplate="$%{y:,.2f}/MWh<extra></extra>",
     ))
     fig.add_trace(go.Scatter(
-        x=[x[-1]], y=[slider_price], mode="markers",
+        x=[x[-1]], y=[latest_price], mode="markers",
         marker=dict(color=GREEN, size=9, line=dict(color=BG, width=2)),
         name="Now", hoverinfo="skip",
     ))
@@ -563,7 +563,7 @@ def render_price_chart(hist: pd.DataFrame, slider_price: float) -> go.Figure:
         xaxis=dict(tickformat="%H:%M", title="AEST"),
         showlegend=False,
     )
-    return _dark_layout(fig, 230)
+    return _dark_layout(fig, 300)
 
 
 def render_dispatch_chart(times: list[datetime], vals: np.ndarray) -> go.Figure:
@@ -648,7 +648,7 @@ def render_titlebar() -> None:
         <div class="titlebar">
             <div>
                 <div class="brand">SODIUM BATTERIES AUSTRALIA</div>
-                <div class="subtitle">16S Na-ion BESS · Micro-Grid Demonstrator</div>
+                <div class="subtitle">48.5V Na-ion C&I Demonstrator</div>
             </div>
             <div class="clock">{now}</div>
         </div>
@@ -688,33 +688,27 @@ def render_status_row(state: str) -> None:
         st.markdown("</div>", unsafe_allow_html=True)
 
 
-def render_power_column(commanded: float, actual: float, dvcc_clamp: bool) -> None:
-    """Column 1 — Power Topology (gauge + commanded-vs-actual cards)."""
-    st.markdown("#### ⚡ Power Topology")
+def render_power_column(actual: float) -> None:
+    """Column 1 — Power Topology (gauge + 7-day energy cards)."""
+    st.markdown("#### Power Topology")
     st.plotly_chart(render_power_gauge(actual), width="stretch")
 
     c1, c2 = st.columns(2)
     with c1:
-        metric_card("Commanded EMS Power", f"{commanded:+.0f} W")
+        metric_card("Energy Charged (Last 7 Days)",
+                    f"{ENERGY_CHARGED_7D_KWH:.1f} kWh")
     with c2:
-        if dvcc_clamp:
-            metric_card("Actual Inverter Power", f"{actual:+.0f} W",
-                        sub="DVCC clamp active", accent=AMBER)
-        else:
-            metric_card("Actual Inverter Power", f"{actual:+.0f} W")
+        metric_card("Energy Discharged (Last 7 Days)",
+                    f"{ENERGY_DISCHARGED_7D_KWH:.1f} kWh")
 
 
 def render_battery_column(soc: float, inject_fault: bool) -> None:
-    """Column 2 — Battery Diagnostics (SOC donuts, cells, temps, limits)."""
-    st.markdown("#### 🔋 Battery Diagnostics")
+    """Column 2 — Battery Diagnostics (SOC donut, cells, temps, limits)."""
+    st.markdown("#### State of Charge")
 
-    bms = soc
-    ems = ems_soc(soc)
-    d1, d2 = st.columns(2)
-    with d1:
-        st.plotly_chart(render_soc_donut(bms, "BMS Reported SOC"), width="stretch")
-    with d2:
-        st.plotly_chart(render_soc_donut(ems, "EMS Calculated SOC"), width="stretch")
+    st.plotly_chart(render_soc_donut(soc, ""), width="stretch")
+    energy_level = NOMINAL_CAPACITY_KWH * soc / 100.0
+    metric_card("Current Level", f"{energy_level:.1f} kWh / {NOMINAL_CAPACITY_KWH:.1f}kWh")
 
     st.plotly_chart(
         render_cell_chart(cell_voltages(inject_fault), inject_fault),
@@ -732,47 +726,57 @@ def render_battery_column(soc: float, inject_fault: bool) -> None:
         f"""
         <div class="limits">
             ACTIVE LIMITS — <b>Charge Limit: {CHARGE_LIMIT_A:.0f} A</b>
-            &nbsp;|&nbsp; <b>Discharge Limit: {DISCHARGE_LIMIT_A:.1f} A</b>
+            &nbsp;|&nbsp; <b>Discharge Limit: {DISCHARGE_LIMIT_A:.0f} A</b>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"""
+        <div class="limits">
+            PACK SPEC — <b>{NOMINAL_CAPACITY_KWH:.1f} kWh</b>
+            &nbsp;|&nbsp; <b>{PACK_NOMINAL_V:.1f} V</b> ({N_MODULES} x 2.425 kWh)
+            &nbsp;|&nbsp; <b>{OP_TEMP_MIN_C:.0f}…{OP_TEMP_MAX_C:.0f} °C</b>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
 
-def render_market_column(spot_price: float, actual_power: float,
-                         status: str, energy: float, eff: float) -> None:
+def render_market_column(actual_power: float, energy: float, eff: float) -> None:
     """Column 3 — Market & Dispatch (spot price, dispatch, revenue, KPIs)."""
-    st.markdown("#### 📈 Market & Dispatch")
+    st.markdown("#### Market & Dispatch")
 
-    hist, status = get_spot_series(spot_price)
-    st.plotly_chart(render_price_chart(hist, spot_price), width="stretch")
+    hist, status, latest_price = get_spot_series()
 
-    freshness = {
-        "live": "LIVE — AEMO via OpenElectricity",
-        "stale": "STALE — cached data",
-        "offline": "OFFLINE — synthetic data",
-    }.get(status, status)
-    st.caption(freshness)
+    if hist.empty:
+        st.caption("UNAVAILABLE — no live or cached price data")
+    else:
+        st.plotly_chart(render_price_chart(hist, latest_price), width="stretch")
+
+        p1, p2 = st.columns(2)
+        with p1:
+            metric_card("Spot Price", f"${latest_price:,.2f} /MWh")
+        with p2:
+            metric_card("Cumulative Revenue", f"${14.50 + latest_price * 0.005:,.2f}",
+                        accent=GREEN)
+
+        freshness = {
+            "live": "LIVE — AEMO via OpenElectricity",
+            "stale": "STALE — cached data",
+            "error": "ERROR — no data available",
+        }.get(status, status)
+        st.caption(freshness)
 
     times, vals = get_dispatch_series(actual_power)
     st.plotly_chart(render_dispatch_chart(times, vals), width="stretch")
-
-    revenue = round(14.50 + spot_price * 0.005, 2)
-    p1, p2 = st.columns(2)
-    with p1:
-        metric_card("Spot Price", f"${spot_price:,.0f} /MWh")
-    with p2:
-        metric_card("Cumulative Revenue", f"${revenue:,.2f}", accent=GREEN)
 
     render_kpi_table(eff, energy)
 
     st.markdown(
         """
         <div class="plaque">
-            This demonstrator monitors a <b>16S Sodium-ion (Na-ion) 20&nbsp;Ah</b> battery
-            pack behind a Victron 5&nbsp;kVA inverter/charger. An Energy Management
-            System (EMS) performs <b>simulated</b> tariff arbitrage against the Australian
-            NEM (VIC1) spot market. All telemetry is synthetic for demonstration purposes.
+            Spot price is live AEMO data; battery telemetry is simulated.
         </div>
         """,
         unsafe_allow_html=True,
@@ -798,7 +802,7 @@ def main() -> None:
     col1, col2, col3 = st.columns([1, 1, 1], gap="medium")
 
     with col1:
-        render_power_column(controls["commanded"], actual_power, controls["dvcc_clamp"])
+        render_power_column(actual_power)
 
     with col2:
         render_battery_column(controls["soc"], controls["inject_fault"])
@@ -807,8 +811,7 @@ def main() -> None:
         # Dummy roundtrip efficiency + energy-cycled figures (slightly reactive).
         energy = round(3.2 + abs(actual_power) / MAX_POWER_W * 1.8, 1)
         eff = 88.0
-        render_market_column(controls["spot_price"], actual_power,
-                             "live", energy, eff)
+        render_market_column(actual_power, energy, eff)
 
 
 if __name__ == "__main__":

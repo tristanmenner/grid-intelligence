@@ -1,10 +1,9 @@
 """
 VIC1 spot-price data-access layer for the BESS Dispatch Engine.
 
-Three-tier fallback:
-  1. Live   — OpenElectricity API v4 (AEMO 5-min dispatch prices)
-  2. Stale  — cached JSON from the last successful fetch
-  3. Offline — synthetic random-walk mock data (last resort)
+Two-tier fallback:
+  1. Live  — OpenElectricity API v4 (AEMO 5-min dispatch prices)
+  2. Stale — cached JSON from the last successful fetch
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import requests
 from zoneinfo import ZoneInfo
@@ -80,55 +78,6 @@ def _parse_api_timestamps(raw: list) -> list[dict]:
         ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
         records.append({"utc_time": ts, "price": round(float(price), 2)})
     return records
-
-
-def _daily_pattern(t: datetime) -> float:
-    """Three-component daily VIC1 price curve: morning peak, evening peak, solar dip."""
-    local = t.replace(tzinfo=timezone.utc).astimezone(AEST)
-    hour = local.hour + local.minute / 60.0
-    base = 65.0
-    base += 30 * np.exp(-((hour - 7.5) ** 2) / 8)   # morning peak
-    base += 40 * np.exp(-((hour - 17.5) ** 2) / 6)   # evening peak
-    base -= 10 * np.exp(-((hour - 12.5) ** 2) / 12)  # solar trough
-    return base
-
-
-# ---------------------------------------------------------------------------
-# Synthetic price generator
-# ---------------------------------------------------------------------------
-
-
-def _synthetic_prices(
-    intervals: int,
-    start_offset: int,
-    last_price: float | None = None,
-    seed: int = 42,
-) -> pd.DataFrame:
-    """Generate synthetic prices using mean-reverting AR(1) to the daily pattern.
-
-    Args:
-        intervals:     Number of 5-min intervals to generate.
-        start_offset:  Offset from the aligned dispatch boundary in 5-min steps
-                       (negative = history, 0 = forecast).
-        last_price:    If given, the AR walk starts from this value; otherwise
-                       seeded from the daily pattern.
-        seed:          RNG seed.
-    """
-    rng = np.random.RandomState(seed)
-    now = align_to_interval()
-    times = [now + timedelta(minutes=(start_offset + i) * 5) for i in range(intervals)]
-
-    prices = []
-    prev = last_price if last_price is not None else _daily_pattern(times[0]) + rng.normal(0, 5)
-
-    for i, t in enumerate(times):
-        pattern = _daily_pattern(t)
-        reversion = 0.05 * (pattern - prev)
-        noise = rng.normal(0, 3 + i * 0.08)
-        prev = max(-10.0, prev + reversion + noise)
-        prices.append(round(prev, 2))
-
-    return pd.DataFrame({"utc_time": times, "price": prices})
 
 
 # ---------------------------------------------------------------------------
@@ -215,14 +164,11 @@ def _load_cache() -> pd.DataFrame | None:
 # ---------------------------------------------------------------------------
 
 
-def fetch_vic1_prices(
-    history_hours: int = 12,
-    forecast_hours: int = 12,
-) -> tuple[pd.DataFrame, str]:
-    """Return a combined history + forecast price DataFrame and a freshness status.
+def fetch_vic1_prices(history_hours: int = 12) -> tuple[pd.DataFrame, str]:
+    """Return the latest VIC1 5-min dispatch-price history and a freshness status.
 
-    Status is ``"live"`` | ``"stale"`` | ``"offline"``.
-    The DataFrame has columns ``utc_time``, ``price``, ``is_forecast``.
+    Status is ``"live"`` | ``"stale"`` | ``"error"``.
+    The DataFrame has columns ``utc_time`` and ``price``.
     """
     # Use the raw current time as the API end-date (not aligned) so the
     # query naturally extends past the dispatch-interval boundary, avoiding
@@ -234,30 +180,10 @@ def fetch_vic1_prices(
 
     if hist_df is not None and len(hist_df) > 0:
         _save_cache(hist_df)
-        status = "live"
-    else:
-        cached = _load_cache()
-        if cached is not None:
-            hist_df, status = cached, "stale"
-        else:
-            hist_df = _synthetic_prices(
-                intervals=history_hours * 12,
-                start_offset=-history_hours * 12,
-                seed=99,
-            )
-            status = "offline"
+        return hist_df, "live"
 
-    hist_df = hist_df.copy()
-    hist_df["is_forecast"] = False
+    cached = _load_cache()
+    if cached is not None:
+        return cached, "stale"
 
-    last = hist_df["price"].iloc[-1] if len(hist_df) > 0 else 75.0
-    fcst_df = _synthetic_prices(
-        intervals=forecast_hours * 12,
-        start_offset=0,
-        last_price=last,
-        seed=42,
-    )
-    fcst_df["is_forecast"] = True
-
-    combined = pd.concat([hist_df, fcst_df], ignore_index=True)
-    return combined, status
+    return pd.DataFrame(columns=["utc_time", "price"]), "error"
