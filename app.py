@@ -247,7 +247,7 @@ def resolve_state(commanded: float, inject_fault: bool) -> str:
         return "CHARGE (GRID)"
     if commanded < 0:
         return "DISCHARGE (SUPPORT)"
-    return "IDLE"
+    return "STANDBY"
 
 
 def resolve_actual_power(commanded: float, dvcc_clamp: bool) -> float:
@@ -661,7 +661,7 @@ def render_status_row(state: str) -> None:
     """Header row: big global-state banner + three comms status LEDs."""
     state_colors = {
         "FAULT": RED,
-        "IDLE": MUTED,
+        "STANDBY": MUTED,
         "CHARGE (GRID)": GREEN,
         "DISCHARGE (SUPPORT)": GREEN,
     }
@@ -690,7 +690,7 @@ def render_status_row(state: str) -> None:
 
 def render_power_column(actual: float) -> None:
     """Column 1 — Power Topology (gauge + 7-day energy cards)."""
-    st.markdown("#### Power Topology")
+    st.markdown("#### Power (Inverter)")
     st.plotly_chart(render_power_gauge(actual), width="stretch")
 
     c1, c2 = st.columns(2)
