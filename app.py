@@ -690,7 +690,7 @@ def render_status_row(state: str) -> None:
 
 def render_power_column(actual: float) -> None:
     """Column 1 — Power Topology (gauge + 7-day energy cards)."""
-    st.markdown("#### Power (Inverter)")
+    st.markdown("#### Power Flow")
     st.plotly_chart(render_power_gauge(actual), width="stretch")
 
     c1, c2 = st.columns(2)
