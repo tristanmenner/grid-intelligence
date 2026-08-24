@@ -3,3 +3,4 @@ plotly>=5.18
 pandas>=2.0
 numpy>=1.26
 requests>=2.28
+python-dotenv>=1.2.3

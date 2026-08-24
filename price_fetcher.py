@@ -8,6 +8,7 @@ Two-tier fallback:
 
 from __future__ import annotations
 
+import os
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,11 +16,16 @@ from pathlib import Path
 import pandas as pd
 import requests
 from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-OPENELECTRICITY_TOKEN = "oe_16VjxavFWhJp1a3dP5jaoF"
+load_dotenv()
+OPENELECTRICITY_TOKEN = os.environ.get("OPENELECTRICITY_TOKEN")
+if not OPENELECTRICITY_TOKEN:
+    raise ValueError("Error: OPENELECTRICITY_TOKEN missing from your local .env file")
+
 API_BASE_URL = "https://api.openelectricity.org.au/v4/market/network/NEM"
 AEST = ZoneInfo("Australia/Sydney")
 
